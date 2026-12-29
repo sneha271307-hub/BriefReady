@@ -4,6 +4,11 @@ require("dotenv").config();
 
 const { GoogleGenAI } = require("@google/genai");
 
+if (!process.env.GEMINI_API_KEY) {
+    console.error("GEMINI_API_KEY is missing. Add it to your .env file.");
+    process.exit(1);
+}
+
 const app = express();
 
 app.use(cors());
@@ -13,6 +18,34 @@ const ai = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY
 });
 
+// Shared handler: check the input, ask Gemini, return its JSON
+const aiRoute = (path, buildPrompt, errorMessage) => {
+    app.post(path, async (req, res) => {
+        const request = req.body?.request;
+
+        if (typeof request !== "string" || !request.trim()) {
+            return res.status(400).json({
+                error: "Please provide a project request."
+            });
+        }
+
+        try {
+            const response = await ai.models.generateContent({
+                model: "gemini-3.5-flash-lite",
+                contents: buildPrompt(request),
+                config: {
+                    responseMimeType: "application/json"
+                }
+            });
+
+            res.json(JSON.parse(response.text));
+        } catch (error) {
+            console.error(`${path} error:`, error);
+            res.status(500).json({ error: errorMessage });
+        }
+    });
+};
+
 // Home route
 app.get("/", (req, res) => {
     res.json({
@@ -21,17 +54,7 @@ app.get("/", (req, res) => {
 });
 
 // AI analysis route
-app.post("/api/analyze", async (req, res) => {
-    try {
-        const { request } = req.body;
-
-        if (!request || !request.trim()) {
-            return res.status(400).json({
-                error: "Please provide a project request."
-            });
-        }
-
-        const prompt = `
+aiRoute("/api/analyze", (request) => `
 You are BriefReady, an expert AI project brief analyst.
 
 Your job is to convert vague, incomplete or contradictory client requests into clear, structured project briefs.
@@ -73,6 +96,7 @@ Return ONLY valid JSON with these exact fields:
     }
   ]
 }
+  
 
 ANALYSIS RULES:
 
@@ -138,29 +162,320 @@ Do not list everything automatically.
 - Never present assumptions as facts.
 - Return empty arrays when no relevant items exist.
 - Return valid JSON only, with no Markdown or additional commentary.
-`;
+`, "Unable to analyze the request. Please try again.");
 
-        const response = await ai.models.generateContent({
-            model: "gemini-3.5-flash-lite",
-            contents: prompt,
-            config: {
-                responseMimeType: "application/json"
-            }
-        });
+// AI Project Reality Check
+aiRoute("/api/reality-check", (request) => `
+You are BriefReady's AI Project Feasibility Analyst.
 
-        const result = JSON.parse(response.text);
+Evaluate the following project request:
 
-        res.json(result);
+"${request}"
 
-    } catch (error) {
-        console.error("AI Analysis Error:", error);
+Return ONLY valid JSON in this structure:
 
-        res.status(500).json({
-            error: "Unable to analyze the request. Please try again."
-        });
+{
+  "overall_score": 0,
+  "verdict": "Risky",
+  "score_breakdown": {
+    "budget": { "score": 0, "explanation": "" },
+    "timeline": { "score": 0, "explanation": "" },
+    "technical": { "score": 0, "explanation": "" },
+    "scope": { "score": 0, "explanation": "" }
+  },
+  "critical_risks": [],
+  "potential_challenges": [],
+  "recommendations": [],
+  "suggested_scope_changes": []
+}
+
+RULES:
+
+1. Give each category a score from 0 to 100.
+2. Calculate the overall score as the average of the four category scores.
+3. Use these verdicts:
+   80-100: Feasible
+   60-79: Mostly Feasible
+   40-59: Challenging
+   0-39: Risky
+4. Evaluate budget against the actual project scope.
+5. Evaluate whether the timeline is realistic.
+6. Evaluate technical complexity and dependencies.
+7. Evaluate whether the requested scope is achievable.
+8. Never invent budget or timeline information.
+9. If information is missing, clearly mention that the assessment is uncertain.
+10. Explain why each identified risk matters.
+11. Give practical recommendations.
+12. Suggest which features should be reduced, postponed or prioritised.
+13. Never guarantee project success or failure.
+14. The four list fields must contain plain text strings, not objects.
+15. Return valid JSON only.
+`, "Unable to perform project reality check.");
+
+// AI Smart Scope Generator
+aiRoute("/api/scope-generator", (request) => `
+You are BriefReady's AI Scope Planning Expert.
+
+Analyze this project request:
+
+"${request}"
+
+Divide the project features into four categories.
+
+Return ONLY valid JSON in this structure:
+
+{
+  "must_have": [{ "feature": "", "reason": "" }],
+  "should_have": [{ "feature": "", "reason": "" }],
+  "could_have": [{ "feature": "", "reason": "" }],
+  "future_scope": [{ "feature": "", "reason": "" }]
+}
+
+RULES:
+
+1. MUST HAVE: Essential features required for the core product to function.
+2. SHOULD HAVE: Important features that improve usability, quality or reliability.
+3. COULD HAVE: Optional features that add value but are not essential.
+4. FUTURE SCOPE: Advanced features that can reasonably be postponed to later versions.
+5. Base feature suggestions on the actual project request.
+6. Never present optional suggestions as confirmed client requirements.
+7. Do not invent client-approved features.
+8. Explain briefly why each feature belongs in its category.
+9. Avoid duplicating features across categories.
+10. Return empty arrays when a category has no relevant items.
+11. Return valid JSON only, without Markdown.
+`, "Unable to generate project scope.");
+
+// AI Project Roadmap Generator
+aiRoute("/api/roadmap-generator", (request) => `
+You are BriefReady's AI Project Roadmap Planner.
+
+Create a realistic development roadmap for the following project:
+
+${request}
+
+Return ONLY valid JSON in this structure:
+
+{
+  "project_summary": "",
+  "total_duration": "",
+  "phases": [
+    {
+      "phase_name": "",
+      "objective": "",
+      "duration": "",
+      "tasks": [
+        {
+          "task": "",
+          "description": "",
+          "estimated_duration": "",
+          "depends_on": []
+        }
+      ],
+      "milestone": ""
     }
-});
+  ],
+  "important_dependencies": [],
+  "potential_delays": [],
+  "final_recommendations": []
+}
 
+RULES:
+
+1. Divide the project into logical development phases.
+2. Include planning, design, development, testing and deployment where relevant.
+3. Break each phase into actionable tasks.
+4. Mention dependencies between tasks.
+5. Provide realistic time estimates.
+6. Consider the budget and timeline if provided.
+7. Do not invent client-approved requirements.
+8. Identify potential delays and bottlenecks.
+9. Keep the roadmap practical for a small development team.
+10. Return valid JSON only.
+`, "Unable to generate project roadmap.");
+
+
+aiRoute(
+    "/api/contradiction-detector",
+    (request) => `
+You are an expert software project requirement analyst.
+
+Analyze the following client project request and identify contradictions.
+
+PROJECT REQUEST:
+${request}
+
+IMPORTANT RULES:
+1. A contradiction means two or more requirements directly conflict.
+2. Do not label a low budget or short deadline as a contradiction.
+3. Separate actual contradictions from feasibility concerns.
+4. Never invent requirements that are not present.
+5. Explain every detected contradiction using evidence from the request.
+6. If no contradictions exist, clearly say so.
+7. Provide practical clarification questions for the client.
+
+Return ONLY valid JSON in this exact structure:
+
+{
+  "has_contradictions": false,
+  "total_contradictions": 0,
+  "contradictions": [
+    {
+      "issue": "",
+      "requirement_one": "",
+      "requirement_two": "",
+      "explanation": "",
+      "severity": "High"
+    }
+  ],
+  "feasibility_concerns": [
+    {
+      "concern": "",
+      "reason": "",
+      "suggestion": ""
+    }
+  ],
+  "client_questions": [],
+  "overall_assessment": ""
+}
+`,
+    "Unable to detect requirement contradictions."
+);
+aiRoute(
+    "/api/completeness-checker",
+    (request) => `
+You are an expert software business analyst and requirement engineering specialist.
+
+Analyze the completeness of the following client project request.
+
+PROJECT REQUEST:
+${request}
+
+YOUR OBJECTIVES:
+
+1. Identify important project information that is missing.
+2. Evaluate whether the requirements are sufficiently detailed for development.
+3. Calculate a Requirement Completeness Score between 0 and 100.
+4. Identify unclear or insufficiently defined requirements.
+5. Generate practical questions that should be asked before development.
+6. Provide recommendations to improve the project brief.
+
+EVALUATION AREAS:
+- Project goals and objectives
+- Target users
+- Functional requirements
+- User roles and permissions
+- UI/UX expectations
+- Technology preferences
+- Security and privacy
+- Integrations and external services
+- Budget and timeline
+- Hosting and deployment
+- Testing and acceptance criteria
+- Maintenance and support
+
+IMPORTANT RULES:
+- Do not assume missing information is confirmed.
+- Do not mark optional details as mandatory without justification.
+- Consider the actual project type when evaluating completeness.
+- A short request should not automatically receive a very low score.
+- Explain why important information is missing.
+- Keep questions specific and useful.
+
+Return ONLY valid JSON in this structure:
+
+{
+  "completeness_score": 0,
+  "completeness_level": "",
+  "project_summary": "",
+  "completed_areas": [],
+  "missing_information": [
+    {
+      "area": "",
+      "missing_detail": "",
+      "importance": "High",
+      "reason": ""
+    }
+  ],
+  "unclear_requirements": [],
+  "client_questions": [
+    {
+      "question": "",
+      "priority": "High",
+      "reason": ""
+    }
+  ],
+  "recommendations": [],
+  "overall_assessment": ""
+}
+`,
+    "Unable to check requirement completeness."
+);
+aiRoute(
+    "/api/risk-analyzer",
+    (request) => `
+You are an expert software project risk management analyst.
+
+Analyze the following client project request and identify potential risks.
+
+PROJECT REQUEST:
+${request}
+
+Analyze these risk categories:
+
+1. Technical Risks
+2. Budget Risks
+3. Timeline Risks
+4. Resource Risks
+5. External Dependency Risks
+
+For every risk, identify:
+- Risk title
+- Risk category
+- Description
+- Probability (Low, Medium, High)
+- Impact (Low, Medium, High)
+- Severity (Low, Medium, High, Critical)
+- Why it matters
+- Prevention strategy
+- Recommended action
+
+IMPORTANT RULES:
+- Identify realistic risks based on the actual request.
+- Do not invent project details.
+- Distinguish confirmed risks from potential risks.
+- Do not duplicate ordinary feasibility concerns unnecessarily.
+- Provide practical mitigation strategies.
+- If information is missing, explain how that uncertainty creates risk.
+- Keep recommendations useful for small development teams.
+
+Return ONLY valid JSON in this structure:
+
+{
+  "project_summary": "",
+  "overall_risk_level": "",
+  "risk_score": 0,
+  "total_risks": 0,
+  "risks": [
+    {
+      "title": "",
+      "category": "",
+      "description": "",
+      "probability": "Medium",
+      "impact": "High",
+      "severity": "High",
+      "why_it_matters": "",
+      "prevention_strategy": "",
+      "recommended_action": ""
+    }
+  ],
+  "critical_actions": [],
+  "final_recommendations": [],
+  "overall_assessment": ""
+}
+`,
+    "Unable to analyze project risks."
+);
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
