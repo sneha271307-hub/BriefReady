@@ -20,30 +20,78 @@ const ai = new GoogleGenAI({
 
 // Shared handler: check the input, ask Gemini, return its JSON
 const aiRoute = (path, buildPrompt, errorMessage) => {
-    app.post(path, async (req, res) => {
-        const request = req.body?.request;
+  app.post(path, async (req, res) => {
+    const request = req.body?.request;
 
-        if (typeof request !== "string" || !request.trim()) {
-            return res.status(400).json({
-                error: "Please provide a project request."
-            });
+    if (typeof request !== "string" || !request.trim()) {
+      return res.status(400).json({
+        error: "A valid project request is required.",
+      });
+    }
+
+    const maxRetries = 2;
+    let attempt = 0;
+
+    while (attempt <= maxRetries) {
+      try {
+        console.log(
+          `🤖 ${path}: AI request started (Attempt ${attempt + 1})`
+        );
+
+        const response = await ai.models.generateContent({
+          model: "gemini-3.5-flash-lite",
+          contents: buildPrompt(request),
+          config: {
+            responseMimeType: "application/json",
+          },
+        });
+
+        const data = JSON.parse(response.text);
+
+        console.log(`✅ ${path}: AI response successful`);
+
+        return res.json(data);
+
+      } catch (error) {
+        const status = Number(
+          error.status || error.code || error.response?.status
+        );
+
+        const message = String(error.message || "");
+
+        const isTemporaryError =
+          [429, 500, 502, 503, 504].includes(status) ||
+          /RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT/i.test(message);
+
+        console.error(
+          `❌ ${path}: Attempt ${attempt + 1} failed:`,
+          message
+        );
+
+        if (isTemporaryError && attempt < maxRetries) {
+          attempt++;
+
+          const delay = attempt * 2000;
+
+          console.log(
+            `⏳ Retrying ${path} in ${delay / 1000} seconds...`
+          );
+
+          await new Promise((resolve) =>
+            setTimeout(resolve, delay)
+          );
+
+          continue;
         }
 
-        try {
-            const response = await ai.models.generateContent({
-                model: "gemini-3.5-flash-lite",
-                contents: buildPrompt(request),
-                config: {
-                    responseMimeType: "application/json"
-                }
-            });
-
-            res.json(JSON.parse(response.text));
-        } catch (error) {
-            console.error(`${path} error:`, error);
-            res.status(500).json({ error: errorMessage });
-        }
-    });
+        return res.status(500).json({
+          error: isTemporaryError
+            ? "The AI service is temporarily busy. Please try again shortly."
+            : errorMessage,
+        });
+      }
+    }
+  });
 };
 
 // Home route
@@ -476,6 +524,7 @@ Return ONLY valid JSON in this structure:
 `,
     "Unable to analyze project risks."
 );
+
 const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {

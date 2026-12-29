@@ -96,51 +96,42 @@ const CAPABILITIES = [
 ];
 
 const postJSON = async (path, body, fallbackMessage) => {
-  const response = await fetch(`${API_URL}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const startTime = performance.now();
 
-  const data = await response.json().catch(() => null);
+  try {
+    const response = await fetch(`${API_URL}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
 
-  if (!response.ok || !data) {
-    throw new Error(
-      data?.error || `${fallbackMessage} (${path}, status ${response.status})`
+    const data = await response.json().catch(() => null);
+
+    const duration = ((performance.now() - startTime) / 1000).toFixed(2);
+
+    console.log(`⏱️ BriefReady API: ${path} completed in ${duration}s`);
+
+    if (!response.ok || !data) {
+      throw new Error(
+        data?.error || `${fallbackMessage} (${path}, status ${response.status})`
+      );
+    }
+
+    return data;
+  } catch (error) {
+    const duration = ((performance.now() - startTime) / 1000).toFixed(2);
+
+    console.error(
+      `❌ BriefReady API: ${path} failed after ${duration}s`,
+      error
     );
-  }
 
-  return data;
+    throw error;
+  }
 };
 
 const toLabel = (key) =>
   key.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
-
-const renderValue = (value) => {
-  if (Array.isArray(value)) {
-    if (!value.length) return <p>None</p>;
-
-    return (
-      <ul>
-        {value.map((item, i) => (
-          <li key={i}>{renderValue(item)}</li>
-        ))}
-      </ul>
-    );
-  }
-
-  if (value && typeof value === "object") {
-    return Object.entries(value).map(([key, inner]) => (
-      <div key={key}>
-        <strong>{toLabel(key)}:</strong> {renderValue(inner)}
-      </div>
-    ));
-  }
-
-  if (typeof value === "boolean") return value ? "Yes" : "No";
-
-  return String(value ?? "");
-};
 
 function App() {
   const [request, setRequest] = useState("");
@@ -194,6 +185,30 @@ function App() {
       setToast((previous) => ({ ...previous, visible: false }));
     }, 3000);
   };
+
+  // WAKE UP BACKEND WHEN BRIEFREADY OPENS
+  useEffect(() => {
+    const warmUpBackend = async () => {
+      try {
+        const startTime = performance.now();
+
+        await fetch(`${API_URL}/`, {
+          method: "GET",
+          cache: "no-store",
+        });
+
+        console.log(
+          `BriefReady backend warm-up completed in ${(
+            performance.now() - startTime
+          ).toFixed(0)}ms`
+        );
+      } catch (error) {
+        console.warn("Backend warm-up pending:", error.message);
+      }
+    };
+
+    warmUpBackend();
+  }, []);
 
   // SAVE PROJECT BRIEF
   useEffect(() => {
@@ -472,12 +487,19 @@ ${(result.client_questions || [])
     />
   );
 
-  // PART 2 GOES DIRECTLY BELOW THIS LINE
-    const bulletList = (items) => (
+  const bulletList = (items) => (
     <ul>
-      {(items || []).map((item, i) => <li key={i}>{item}</li>)}
+      {(items || []).map((item, i) => <li key={i}>{toText(item)}</li>)}
     </ul>
   );
+
+  // Safely show AI list items, even if the backend sends objects
+  const toText = (item) =>
+    item && typeof item === "object"
+      ? Object.entries(item)
+          .map(([key, value]) => `${toLabel(key)}: ${value}`)
+          .join(" | ")
+      : item;
 
   const errorBox = (message) =>
     message && <div className="error-message">{message}</div>;
@@ -681,7 +703,7 @@ ${(result.client_questions || [])
                         <p>{task.description}</p>
                         <p><strong>Estimated Time:</strong> {task.estimated_duration}</p>
                         {task.depends_on?.length > 0 && (
-                          <p><strong>Dependencies:</strong> {task.depends_on.join(", ")}</p>
+                          <p><strong>Dependencies:</strong> {[].concat(task.depends_on).join(", ")}</p>
                         )}
                       </div>
                     ))}
@@ -699,339 +721,300 @@ ${(result.client_questions || [])
               </section>
             )}
 
-           {activeFeature === "contradictions" && errorBox(contradictionError)}
+            {activeFeature === "contradictions" && errorBox(contradictionError)}
             {activeFeature === "contradictions" && contradictionLoading && <div className="feature-loading">Checking for conflicting requirements...</div>}
+            {activeFeature === "contradictions" && contradictions && (
+              <section className="smart-scope contradiction-section">
+                <h2>⚡ AI Requirement Contradiction Analysis</h2>
 
-{activeFeature === "contradictions" && contradictions && (
-  <section className="smart-scope contradiction-section">
-    <h2>⚡ AI Requirement Contradiction Analysis</h2>
+                <div className="contradiction-summary">
+                  <div className="contradiction-stat">
+                    <h3>{contradictions.total_contradictions ?? 0}</h3>
+                    <p>Contradictions Found</p>
+                  </div>
 
-    <div className="contradiction-summary">
-      <div className="contradiction-stat">
-        <h3>{contradictions.total_contradictions ?? 0}</h3>
-        <p>Contradictions Found</p>
-      </div>
+                  <div className="contradiction-stat">
+                    <h3>{contradictions.has_contradictions ? "⚠️ Yes" : "✓ No"}</h3>
+                    <p>Conflicting Requirements</p>
+                  </div>
+                </div>
 
-      <div className="contradiction-stat">
-        <h3>
-          {contradictions.has_contradictions ? "⚠️ Yes" : "✓ No"}
-        </h3>
-        <p>Conflicting Requirements</p>
-      </div>
-    </div>
+                <h3>
+                  {contradictions.has_contradictions
+                    ? "Conflicting Requirements Detected"
+                    : "No Direct Contradictions Found"}
+                </h3>
 
-    <h3>
-      {contradictions.has_contradictions
-        ? "Conflicting Requirements Detected"
-        : "No Direct Contradictions Found"}
-    </h3>
+                {(contradictions.contradictions || []).map((item, i) => (
+                  <div className="contradiction-card" key={i}>
+                    <h4>⚔️ {item.issue}</h4>
+                    <p><strong>Requirement 1:</strong> {item.requirement_one}</p>
+                    <p><strong>Requirement 2:</strong> {item.requirement_two}</p>
+                    <p>{item.explanation}</p>
+                    <span className="contradiction-severity">
+                      Severity: {item.severity}
+                    </span>
+                  </div>
+                ))}
 
-    {(contradictions.contradictions || []).map((item, i) => (
-      <div className="contradiction-card" key={i}>
-        <h4>⚔️ {item.issue}</h4>
+                <h3>🔍 Feasibility Concerns</h3>
+                {(contradictions.feasibility_concerns || []).map((item, i) => (
+                  <div className="contradiction-card" key={i}>
+                    <h4>{item.concern}</h4>
+                    <p>{item.reason}</p>
+                    <p><strong>Suggested Solution:</strong> {item.suggestion}</p>
+                  </div>
+                ))}
 
-        <p>
-          <strong>Requirement 1:</strong> {item.requirement_one}
-        </p>
+                <h3>💬 Questions to Ask the Client</h3>
+                {bulletList(contradictions.client_questions)}
 
-        <p>
-          <strong>Requirement 2:</strong> {item.requirement_two}
-        </p>
+                <h3>📋 Overall Assessment</h3>
+                <div className="contradiction-card">
+                  <p>{contradictions.overall_assessment}</p>
+                </div>
+              </section>
+            )}
 
-        <p>{item.explanation}</p>
-
-        <span className="contradiction-severity">
-          Severity: {item.severity}
-        </span>
-      </div>
-    ))}
-
-    <h3>🔍 Feasibility Concerns</h3>
-
-    {(contradictions.feasibility_concerns || []).map((item, i) => (
-      <div className="contradiction-card" key={i}>
-        <h4>{item.concern}</h4>
-        <p>{item.reason}</p>
-        <p>
-          <strong>Suggested Solution:</strong> {item.suggestion}
-        </p>
-      </div>
-    ))}
-
-    <h3>💬 Questions to Ask the Client</h3>
-    {bulletList(contradictions.client_questions)}
-
-    <h3>📋 Overall Assessment</h3>
-    <div className="contradiction-card">
-      <p>{contradictions.overall_assessment}</p>
-    </div>
-  </section>
-)}
-
-           {activeFeature === "risk" && errorBox(riskError)}
+            {activeFeature === "risk" && errorBox(riskError)}
             {activeFeature === "risk" && riskLoading && <div className="feature-loading">Analyzing project risks...</div>}
+            {activeFeature === "risk" && riskAnalysis && (
+              <section className="risk-section">
+                <div className="risk-header">
+                  <span className="risk-eyebrow">⚡ BREATHING STYLE: RISK DETECTION</span>
+                  <h2>🛡️ AI Risk & Impact Analyzer</h2>
+                  <p>Identify potential project threats before they become real problems.</p>
+                </div>
 
-{activeFeature === "risk" && riskAnalysis && (
-  <section className="risk-section">
-    <div className="risk-header">
-      <span className="risk-eyebrow">⚡ BREATHING STYLE: RISK DETECTION</span>
-      <h2>🛡️ AI Risk & Impact Analyzer</h2>
-      <p>Identify potential project threats before they become real problems.</p>
-    </div>
+                <div className="risk-summary">
+                  <div className="risk-stat">
+                    <span>Overall Risk</span>
+                    <h3>{riskAnalysis.overall_risk_level || "Not specified"}</h3>
+                  </div>
 
-    <div className="risk-summary">
-      <div className="risk-stat">
-        <span>Overall Risk</span>
-        <h3>{riskAnalysis.overall_risk_level || "Not specified"}</h3>
-      </div>
+                  <div className="risk-stat">
+                    <span>Risk Score</span>
+                    <h3>{riskAnalysis.risk_score ?? 0}<small>/100</small></h3>
+                  </div>
 
-      <div className="risk-stat">
-        <span>Risk Score</span>
-        <h3>{riskAnalysis.risk_score ?? 0}<small>/100</small></h3>
-      </div>
+                  <div className="risk-stat">
+                    <span>Total Risks</span>
+                    <h3>{riskAnalysis.total_risks ?? riskAnalysis.risks?.length ?? 0}</h3>
+                  </div>
+                </div>
 
-      <div className="risk-stat">
-        <span>Total Risks</span>
-        <h3>{riskAnalysis.total_risks ?? riskAnalysis.risks?.length ?? 0}</h3>
-      </div>
-    </div>
+                <div className="risk-project-summary">
+                  <h3>📜 Project Risk Overview</h3>
+                  <p>{riskAnalysis.project_summary || "No project summary available."}</p>
+                </div>
 
-    <div className="risk-project-summary">
-      <h3>📜 Project Risk Overview</h3>
-      <p>{riskAnalysis.project_summary || "No project summary available."}</p>
-    </div>
+                <h3 className="risk-subheading">⚔️ Identified Project Risks</h3>
 
-    <h3 className="risk-subheading">⚔️ Identified Project Risks</h3>
+                {(riskAnalysis.risks || []).map((risk, index) => (
+                  <div className="risk-card" key={index}>
+                    <div className="risk-card-top">
+                      <span className="risk-number">RISK #{index + 1}</span>
+                      <span className={`risk-severity ${String(risk.severity || "").toLowerCase()}`}>
+                        {risk.severity || "Unspecified"}
+                      </span>
+                    </div>
 
-    {(riskAnalysis.risks || []).map((risk, index) => (
-      <div className="risk-card" key={index}>
-        <div className="risk-card-top">
-          <span className="risk-number">RISK #{index + 1}</span>
-          <span className={`risk-severity ${String(risk.severity || "").toLowerCase()}`}>
-            {risk.severity || "Unspecified"}
-          </span>
-        </div>
+                    <h3>{risk.title}</h3>
+                    <span className="risk-category">{risk.category || "General"}</span>
+                    <p>{risk.description}</p>
 
-        <h3>{risk.title}</h3>
+                    <div className="risk-details">
+                      <div>
+                        <strong>Probability</strong>
+                        <p>{risk.probability || "Not specified"}</p>
+                      </div>
+                      <div>
+                        <strong>Impact</strong>
+                        <p>{risk.impact || "Not specified"}</p>
+                      </div>
+                    </div>
 
-        <span className="risk-category">
-          {risk.category || "General"}
-        </span>
+                    <div className="risk-explanation">
+                      <strong>Why it matters</strong>
+                      <p>{risk.why_it_matters}</p>
+                    </div>
 
-        <p>{risk.description}</p>
+                    <div className="risk-prevention">
+                      <strong>🛡️ Prevention Strategy</strong>
+                      <p>{risk.prevention_strategy}</p>
+                    </div>
 
-        <div className="risk-details">
-          <div>
-            <strong>Probability</strong>
-            <p>{risk.probability || "Not specified"}</p>
-          </div>
+                    <div className="risk-action">
+                      <strong>⚡ Recommended Action</strong>
+                      <p>{risk.recommended_action}</p>
+                    </div>
+                  </div>
+                ))}
 
-          <div>
-            <strong>Impact</strong>
-            <p>{risk.impact || "Not specified"}</p>
-          </div>
-        </div>
+                <div className="risk-action-panel">
+                  <h3>🔥 Critical Actions to Take</h3>
+                  {bulletList(riskAnalysis.critical_actions)}
+                </div>
 
-        <div className="risk-explanation">
-          <strong>Why it matters</strong>
-          <p>{risk.why_it_matters}</p>
-        </div>
+                <div className="risk-recommendations">
+                  <h3>✨ Final Recommendations</h3>
+                  {bulletList(riskAnalysis.final_recommendations)}
+                </div>
 
-        <div className="risk-prevention">
-          <strong>🛡️ Prevention Strategy</strong>
-          <p>{risk.prevention_strategy}</p>
-        </div>
+                <div className="risk-assessment">
+                  <h3>📋 Overall Assessment</h3>
+                  <p>{riskAnalysis.overall_assessment}</p>
+                </div>
+              </section>
+            )}
 
-        <div className="risk-action">
-          <strong>⚡ Recommended Action</strong>
-          <p>{risk.recommended_action}</p>
-        </div>
-      </div>
-    ))}
-
-    <div className="risk-action-panel">
-      <h3>🔥 Critical Actions to Take</h3>
-      {bulletList(riskAnalysis.critical_actions)}
-    </div>
-
-    <div className="risk-recommendations">
-      <h3>✨ Final Recommendations</h3>
-      {bulletList(riskAnalysis.final_recommendations)}
-    </div>
-
-    <div className="risk-assessment">
-      <h3>📋 Overall Assessment</h3>
-      <p>{riskAnalysis.overall_assessment}</p>
-    </div>
-  </section>
-)}
             {activeFeature === "completeness" && errorBox(completenessError)}
             {activeFeature === "completeness" && completenessLoading && <div className="feature-loading">Checking requirement completeness...</div>}
+            {activeFeature === "completeness" && completeness && (
+              <section className="smart-scope completeness-section">
+                <div className="completeness-header">
+                  <span className="section-eyebrow">PROJECT INTELLIGENCE · 06</span>
+                  <h2>Requirement Completeness Check</h2>
+                  <p>Discover how much information your project brief contains.</p>
+                </div>
 
-{activeFeature === "completeness" && completeness && (
-  <section className="smart-scope completeness-section">
+                <div className="completeness-score-card">
+                  <div>
+                    <span>COMPLETENESS SCORE</span>
+                    <h1>
+                      {completeness.completeness_score ?? completeness.score ?? 0}
+                      <small>/100</small>
+                    </h1>
+                    <strong>{completeness.completeness_level ?? "Assessment"}</strong>
+                  </div>
 
-    <div className="completeness-header">
-      <span className="section-eyebrow">PROJECT INTELLIGENCE · 06</span>
-      <h2>Requirement Completeness Check</h2>
-      <p>Discover how much information your project brief contains.</p>
-    </div>
+                  <div className="completeness-progress">
+                    <div
+                      className="completeness-progress-fill"
+                      style={{
+                        width: `${Math.min(100, Math.max(0, Number(
+                          completeness.completeness_score ?? completeness.score ?? 0
+                        )))}%`,
+                      }}
+                    />
+                  </div>
+                </div>
 
-    <div className="completeness-score-card">
-      <div>
-        <span>COMPLETENESS SCORE</span>
-        <h1>
-          {completeness.completeness_score ??
-            completeness.score ?? 0}
-          <small>/100</small>
-        </h1>
-        <strong>
-          {completeness.completeness_level ?? "Assessment"}
-        </strong>
-      </div>
+                <div className="completeness-summary">
+                  <h3>Project Summary</h3>
+                  <p>{completeness.project_summary}</p>
+                </div>
 
-      <div className="completeness-progress">
-        <div
-          className="completeness-progress-fill"
-          style={{
-            width: `${Math.min(100, Math.max(0, Number(
-              completeness.completeness_score ??
-              completeness.score ?? 0
-            )))}%`
-          }}
-        />
-      </div>
-    </div>
+                <div className="completeness-grid">
+                  <div className="completeness-card completed-card">
+                    <h3>✓ Completed Areas</h3>
+                    {(completeness.completed_areas || []).map((item, i) => (
+                      <div className="completeness-item" key={i}>
+                        <span>✓</span>
+                        <p>{toText(item)}</p>
+                      </div>
+                    ))}
+                  </div>
 
-    <div className="completeness-summary">
-      <h3>Project Summary</h3>
-      <p>{completeness.project_summary}</p>
-    </div>
+                  <div className="completeness-card missing-card">
+                    <h3>✦ Missing Information</h3>
+                    {(completeness.missing_information || []).map((item, i) => (
+                      <div className="completeness-item" key={i}>
+                        <h4>{item.area}</h4>
+                        <p>{item.missing_detail}</p>
+                        <span className={`importance-badge ${String(item.importance || "").toLowerCase()}`}>
+                          {item.importance} Importance
+                        </span>
+                        <p>{item.reason}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
 
-    <div className="completeness-grid">
+                <div className="completeness-card">
+                  <h3>⚡ Unclear Requirements</h3>
+                  {(completeness.unclear_requirements || []).map((item, i) => (
+                    <div className="completeness-item" key={i}>
+                      <span>?</span>
+                      <p>{toText(item)}</p>
+                    </div>
+                  ))}
+                </div>
 
-      <div className="completeness-card completed-card">
-        <h3>✓ Completed Areas</h3>
+                <div className="completeness-card">
+                  <h3>💬 Questions for the Client</h3>
+                  {(completeness.client_questions || []).map((item, i) => (
+                    <div className="completeness-item" key={i}>
+                      <h4>{item.question}</h4>
+                      <span className={`importance-badge ${String(item.priority || "").toLowerCase()}`}>
+                        {item.priority} Priority
+                      </span>
+                      <p>{item.reason}</p>
+                    </div>
+                  ))}
+                </div>
 
-        {(completeness.completed_areas || []).map((item, i) => (
-          <div className="completeness-item" key={i}>
-            <span>✓</span>
-            <p>{item}</p>
-          </div>
-        ))}
-      </div>
+                <div className="completeness-card">
+                  <h3>✧ Recommendations</h3>
+                  {bulletList(completeness.recommendations)}
+                </div>
 
-      <div className="completeness-card missing-card">
-        <h3>✦ Missing Information</h3>
-
-        {(completeness.missing_information || []).map((item, i) => (
-          <div className="completeness-item" key={i}>
-            <h4>{item.area}</h4>
-            <p>{item.missing_detail}</p>
-
-            <span className={`importance-badge ${
-              String(item.importance || "").toLowerCase()
-            }`}>
-              {item.importance} Importance
-            </span>
-
-            <p>{item.reason}</p>
-          </div>
-        ))}
-      </div>
-
-    </div>
-
-    <div className="completeness-card">
-      <h3>⚡ Unclear Requirements</h3>
-
-      {(completeness.unclear_requirements || []).map((item, i) => (
-        <div className="completeness-item" key={i}>
-          <span>?</span>
-          <p>{item}</p>
-        </div>
-      ))}
-    </div>
-
-    <div className="completeness-card">
-      <h3>💬 Questions for the Client</h3>
-
-      {(completeness.client_questions || []).map((item, i) => (
-        <div className="completeness-item" key={i}>
-          <h4>{item.question}</h4>
-          <span className={`importance-badge ${
-            String(item.priority || "").toLowerCase()
-          }`}>
-            {item.priority} Priority
-          </span>
-          <p>{item.reason}</p>
-        </div>
-      ))}
-    </div>
-
-    <div className="completeness-card">
-      <h3>✧ Recommendations</h3>
-
-      {bulletList(completeness.recommendations)}
-    </div>
-
-    <div className="completeness-summary">
-      <h3>Overall Assessment</h3>
-      <p>{completeness.overall_assessment}</p>
-    </div>
-
-  </section>
-)}
+                <div className="completeness-summary">
+                  <h3>Overall Assessment</h3>
+                  <p>{completeness.overall_assessment}</p>
+                </div>
+              </section>
+            )}
 
             {activeFeature === "brief" && (
               <div className="editable-brief-view">
-            <section>
-              <h3>Original Request</h3>
-              <p>{result.original_request}</p>
-            </section>
+                <section>
+                  <h3>Original Request</h3>
+                  <p>{result.original_request}</p>
+                </section>
 
-            {editableSections.map(([key, title, titleClass, field, extra]) => (
-              <section key={key}>
-                <h3 className={`section-title ${titleClass}`}>{title}</h3>
-                {result[key]?.map((item, i) => (
-                  <div key={i} className="result-item">
-                    {editField(key, i, field)}
-                    {item.evidence !== undefined && key !== "missing_decisions" && (
-                      <p>Evidence: "{item.evidence}"</p>
-                    )}
-                    {extra && editField(key, i, extra, "textarea")}
-                  </div>
+                {editableSections.map(([key, title, titleClass, field, extra]) => (
+                  <section key={key}>
+                    <h3 className={`section-title ${titleClass}`}>{title}</h3>
+                    {result[key]?.map((item, i) => (
+                      <div key={i} className="result-item">
+                        {editField(key, i, field)}
+                        {item.evidence !== undefined && key !== "missing_decisions" && (
+                          <p>Evidence: "{item.evidence}"</p>
+                        )}
+                        {extra && editField(key, i, extra, "textarea")}
+                      </div>
+                    ))}
+                  </section>
                 ))}
-              </section>
-            ))}
 
-            <section>
-              <h3 className="section-title">Deliverables Checklist</h3>
-              {result.deliverables?.map((item, i) => (
-                <div className="checklist-item" key={i}>
-                  <input
-                    type="checkbox"
-                    checked={completedDeliverables.includes(i)}
-                    onChange={() => toggleDeliverable(i)}
-                  />
-                  <input
-                    className={`edit-field ${completedDeliverables.includes(i) ? "completed" : ""}`}
-                    value={item}
-                    onChange={(e) => updateDeliverable(i, e.target.value)}
-                  />
-                </div>
-              ))}
-            </section>
+                <section>
+                  <h3 className="section-title">Deliverables Checklist</h3>
+                  {result.deliverables?.map((item, i) => (
+                    <div className="checklist-item" key={i}>
+                      <input
+                        type="checkbox"
+                        checked={completedDeliverables.includes(i)}
+                        onChange={() => toggleDeliverable(i)}
+                      />
+                      <input
+                        className={`edit-field ${completedDeliverables.includes(i) ? "completed" : ""}`}
+                        value={item}
+                        onChange={(e) => updateDeliverable(i, e.target.value)}
+                      />
+                    </div>
+                  ))}
+                </section>
 
-            <section>
-              <h3 className="section-title">Questions for the Client</h3>
-              {result.client_questions?.map((item, i) => (
-                <div key={i} className="result-item">
-                  {editField("client_questions", i, "question")}
-                  {editField("client_questions", i, "priority")}
-                </div>
-              ))}
-            </section>
+                <section>
+                  <h3 className="section-title">Questions for the Client</h3>
+                  {result.client_questions?.map((item, i) => (
+                    <div key={i} className="result-item">
+                      {editField("client_questions", i, "question")}
+                      {editField("client_questions", i, "priority")}
+                    </div>
+                  ))}
+                </section>
               </div>
             )}
           </section>
