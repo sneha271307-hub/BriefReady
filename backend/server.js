@@ -3,22 +3,41 @@ const cors = require("cors");
 require("dotenv").config();
 
 const { GoogleGenAI } = require("@google/genai");
-
-if (!process.env.GEMINI_API_KEY) {
-    console.error("GEMINI_API_KEY is missing. Add it to your .env file.");
-    process.exit(1);
-}
+const Groq = require("groq-sdk");
 
 const app = express();
 
 app.use(cors());
 app.use(express.json());
 
-const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY
-});
+// AI PROVIDER
+const AI_PROVIDER = process.env.AI_PROVIDER || "groq";
 
-// Shared handler: check the input, ask Gemini, return its JSON
+// Gemini backup
+const gemini = process.env.GEMINI_API_KEY
+  ? new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+    })
+  : null;
+
+// Groq setup
+const groq = process.env.GROQ_API_KEY
+  ? new Groq({
+      apiKey: process.env.GROQ_API_KEY,
+    })
+  : null;
+
+if (AI_PROVIDER === "groq" && !groq) {
+  console.error("GROQ_API_KEY is missing.");
+  process.exit(1);
+}
+
+if (AI_PROVIDER === "gemini" && !gemini) {
+  console.error("GEMINI_API_KEY is missing.");
+  process.exit(1);
+}
+
+// Shared AI handler
 const aiRoute = (path, buildPrompt, errorMessage) => {
   app.post(path, async (req, res) => {
     const request = req.body?.request;
@@ -35,20 +54,41 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
     while (attempt <= maxRetries) {
       try {
         console.log(
-          `🤖 ${path}: AI request started (Attempt ${attempt + 1})`
+          `AI request: ${path} | ${AI_PROVIDER} | Attempt ${attempt + 1}`
         );
 
-        const response = await ai.models.generateContent({
-          model: "gemini-3.5-flash-lite",
-          contents: buildPrompt(request),
-          config: {
-            responseMimeType: "application/json",
-          },
-        });
+        let data;
 
-        const data = JSON.parse(response.text);
+        if (AI_PROVIDER === "groq") {
+          const response = await groq.chat.completions.create({
+            model: "openai/gpt-oss-120b",
+            messages: [
+              {
+                role: "user",
+                content: buildPrompt(request),
+              },
+            ],
+            response_format: {
+              type: "json_object",
+            },
+          });
 
-        console.log(`✅ ${path}: AI response successful`);
+          data = JSON.parse(
+            response.choices[0].message.content
+          );
+        } else {
+          const response = await gemini.models.generateContent({
+            model: "gemini-3.5-flash-lite",
+            contents: buildPrompt(request),
+            config: {
+              responseMimeType: "application/json",
+            },
+          });
+
+          data = JSON.parse(response.text);
+        }
+
+        console.log(`AI response successful: ${path}`);
 
         return res.json(data);
 
@@ -64,7 +104,7 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
           /RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT/i.test(message);
 
         console.error(
-          `❌ ${path}: Attempt ${attempt + 1} failed:`,
+          `${path} failed on attempt ${attempt + 1}:`,
           message
         );
 
@@ -73,11 +113,9 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
 
           const delay = attempt * 2000;
 
-          console.log(
-            `⏳ Retrying ${path} in ${delay / 1000} seconds...`
-          );
+          console.log(`Retrying in ${delay / 1000} seconds...`);
 
-          await new Promise((resolve) =>
+          await new Promise(resolve =>
             setTimeout(resolve, delay)
           );
 
@@ -93,13 +131,6 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
     }
   });
 };
-
-// Home route
-app.get("/", (req, res) => {
-    res.json({
-        message: "BriefReady Backend is running!"
-    });
-});
 
 // AI analysis route
 aiRoute("/api/analyze", (request) => `
