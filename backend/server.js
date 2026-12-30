@@ -11,7 +11,12 @@ app.use(cors());
 app.use(express.json());
 
 // AI PROVIDER
-const AI_PROVIDER = process.env.AI_PROVIDER || "groq";
+const AI_PROVIDER = (process.env.AI_PROVIDER || "groq").trim().toLowerCase();
+
+if (!["groq", "gemini"].includes(AI_PROVIDER)) {
+  console.error(`Invalid AI_PROVIDER "${AI_PROVIDER}". Use "groq" or "gemini".`);
+  process.exit(1);
+}
 
 // Gemini backup
 const gemini = process.env.GEMINI_API_KEY
@@ -20,10 +25,11 @@ const gemini = process.env.GEMINI_API_KEY
     })
   : null;
 
-// Groq setup
+// Groq setup (SDK retries are off because aiRoute does its own retries)
 const groq = process.env.GROQ_API_KEY
   ? new Groq({
       apiKey: process.env.GROQ_API_KEY,
+      maxRetries: 0,
     })
   : null;
 
@@ -38,7 +44,7 @@ if (AI_PROVIDER === "gemini" && !gemini) {
 }
 
 // Shared AI handler
-const aiRoute = (path, buildPrompt, errorMessage) => {
+const aiRoute = (path, buildPrompt, errorMessage, postProcess = (data) => data) => {
   app.post(path, async (req, res) => {
     const request = req.body?.request;
 
@@ -48,6 +54,7 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
       });
     }
 
+    const prompt = buildPrompt(request.trim());
     const maxRetries = 2;
     let attempt = 0;
 
@@ -57,67 +64,62 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
           `AI request: ${path} | ${AI_PROVIDER} | Attempt ${attempt + 1}`
         );
 
-        let data;
+        let text;
 
         if (AI_PROVIDER === "groq") {
           const response = await groq.chat.completions.create({
             model: "openai/gpt-oss-120b",
-            messages: [
-              {
-                role: "user",
-                content: buildPrompt(request),
-              },
-            ],
-            response_format: {
-              type: "json_object",
-            },
+            messages: [{ role: "user", content: prompt }],
+            response_format: { type: "json_object" },
           });
 
-          data = JSON.parse(
-            response.choices[0].message.content
-          );
+          text = response.choices?.[0]?.message?.content;
         } else {
           const response = await gemini.models.generateContent({
             model: "gemini-3.5-flash-lite",
-            contents: buildPrompt(request),
-            config: {
-              responseMimeType: "application/json",
-            },
+            contents: prompt,
+            config: { responseMimeType: "application/json" },
           });
 
-          data = JSON.parse(response.text);
+          text = response.text;
         }
+
+        // Empty or broken output throws SyntaxError and gets retried
+        const data = JSON.parse(text || "");
+
+        if (!data || typeof data !== "object" || Array.isArray(data)) {
+          throw new SyntaxError("AI response is not a JSON object.");
+        }
+
+        const result = postProcess(data);
 
         console.log(`AI response successful: ${path}`);
 
-        return res.json(data);
-
+        return res.json(result);
       } catch (error) {
-        const status = Number(
-          error.status || error.code || error.response?.status
-        );
-
+        const status = Number(error.status || error.response?.status || error.code);
         const message = String(error.message || "");
+        const details = `${error.code} ${error.cause?.code} ${message}`;
 
         const isTemporaryError =
           [429, 500, 502, 503, 504].includes(status) ||
-          /RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT/i.test(message);
+          /RESOURCE_EXHAUSTED|UNAVAILABLE|ECONNRESET|ETIMEDOUT|Connection error|timed out|fetch failed/i.test(
+            details
+          );
 
-        console.error(
-          `${path} failed on attempt ${attempt + 1}:`,
-          message
-        );
+        const isBadOutput =
+          error instanceof SyntaxError || /json_validate_failed/i.test(details);
 
-        if (isTemporaryError && attempt < maxRetries) {
+        console.error(`${path} failed on attempt ${attempt + 1}:`, message);
+
+        if ((isTemporaryError || isBadOutput) && attempt < maxRetries) {
           attempt++;
 
           const delay = attempt * 2000;
 
           console.log(`Retrying in ${delay / 1000} seconds...`);
 
-          await new Promise(resolve =>
-            setTimeout(resolve, delay)
-          );
+          await new Promise((resolve) => setTimeout(resolve, delay));
 
           continue;
         }
@@ -130,6 +132,46 @@ const aiRoute = (path, buildPrompt, errorMessage) => {
       }
     }
   });
+};
+
+// Calculate totals in code instead of trusting the AI's arithmetic
+const fixRealityScore = (data) => {
+  const scores = ["budget", "timeline", "technical", "scope"].map((key) =>
+    Number(data.score_breakdown?.[key]?.score ?? NaN)
+  );
+
+  if (scores.every(Number.isFinite)) {
+    const average = Math.round(scores.reduce((a, b) => a + b, 0) / scores.length);
+
+    data.overall_score = average;
+    data.verdict =
+      average >= 80
+        ? "Feasible"
+        : average >= 60
+        ? "Mostly Feasible"
+        : average >= 40
+        ? "Challenging"
+        : "Risky";
+  }
+
+  return data;
+};
+
+const fixContradictionCount = (data) => {
+  if (Array.isArray(data.contradictions)) {
+    data.total_contradictions = data.contradictions.length;
+    data.has_contradictions = data.contradictions.length > 0;
+  }
+
+  return data;
+};
+
+const fixRiskCount = (data) => {
+  if (Array.isArray(data.risks)) {
+    data.total_risks = data.risks.length;
+  }
+
+  return data;
 };
 
 // AI analysis route
@@ -175,7 +217,6 @@ Return ONLY valid JSON with these exact fields:
     }
   ]
 }
-  
 
 ANALYSIS RULES:
 
@@ -289,7 +330,7 @@ RULES:
 13. Never guarantee project success or failure.
 14. The four list fields must contain plain text strings, not objects.
 15. Return valid JSON only.
-`, "Unable to perform project reality check.");
+`, "Unable to perform project reality check.", fixRealityScore);
 
 // AI Smart Scope Generator
 aiRoute("/api/scope-generator", (request) => `
@@ -331,7 +372,7 @@ You are BriefReady's AI Project Roadmap Planner.
 
 Create a realistic development roadmap for the following project:
 
-${request}
+"${request}"
 
 Return ONLY valid JSON in this structure:
 
@@ -373,16 +414,14 @@ RULES:
 10. Return valid JSON only.
 `, "Unable to generate project roadmap.");
 
-
-aiRoute(
-    "/api/contradiction-detector",
-    (request) => `
+// Contradiction Detector
+aiRoute("/api/contradiction-detector", (request) => `
 You are an expert software project requirement analyst.
 
 Analyze the following client project request and identify contradictions.
 
 PROJECT REQUEST:
-${request}
+"${request}"
 
 IMPORTANT RULES:
 1. A contradiction means two or more requirements directly conflict.
@@ -392,6 +431,7 @@ IMPORTANT RULES:
 5. Explain every detected contradiction using evidence from the request.
 6. If no contradictions exist, clearly say so.
 7. Provide practical clarification questions for the client.
+8. client_questions must contain plain text strings.
 
 Return ONLY valid JSON in this exact structure:
 
@@ -417,18 +457,16 @@ Return ONLY valid JSON in this exact structure:
   "client_questions": [],
   "overall_assessment": ""
 }
-`,
-    "Unable to detect requirement contradictions."
-);
-aiRoute(
-    "/api/completeness-checker",
-    (request) => `
+`, "Unable to detect requirement contradictions.", fixContradictionCount);
+
+// Completeness Checker
+aiRoute("/api/completeness-checker", (request) => `
 You are an expert software business analyst and requirement engineering specialist.
 
 Analyze the completeness of the following client project request.
 
 PROJECT REQUEST:
-${request}
+"${request}"
 
 YOUR OBJECTIVES:
 
@@ -460,6 +498,7 @@ IMPORTANT RULES:
 - A short request should not automatically receive a very low score.
 - Explain why important information is missing.
 - Keep questions specific and useful.
+- completed_areas, unclear_requirements and recommendations must contain plain text strings.
 
 Return ONLY valid JSON in this structure:
 
@@ -487,18 +526,16 @@ Return ONLY valid JSON in this structure:
   "recommendations": [],
   "overall_assessment": ""
 }
-`,
-    "Unable to check requirement completeness."
-);
-aiRoute(
-    "/api/risk-analyzer",
-    (request) => `
+`, "Unable to check requirement completeness.");
+
+// Risk Analyzer
+aiRoute("/api/risk-analyzer", (request) => `
 You are an expert software project risk management analyst.
 
 Analyze the following client project request and identify potential risks.
 
 PROJECT REQUEST:
-${request}
+"${request}"
 
 Analyze these risk categories:
 
@@ -527,6 +564,8 @@ IMPORTANT RULES:
 - Provide practical mitigation strategies.
 - If information is missing, explain how that uncertainty creates risk.
 - Keep recommendations useful for small development teams.
+- risk_score is from 0 to 100, where a higher score means higher risk.
+- critical_actions and final_recommendations must contain plain text strings.
 
 Return ONLY valid JSON in this structure:
 
@@ -552,12 +591,35 @@ Return ONLY valid JSON in this structure:
   "final_recommendations": [],
   "overall_assessment": ""
 }
-`,
-    "Unable to analyze project risks."
-);
+`, "Unable to analyze project risks.", fixRiskCount);
+
+// Return JSON (not an HTML error page) for bad request bodies
+app.use((error, req, res, next) => {
+  if (res.headersSent) return next(error);
+
+  console.error("Request error:", error.message);
+
+  const status = error.status || 500;
+
+  res.status(status).json({
+    error:
+      status === 413
+        ? "The project request is too large."
+        : status < 500
+        ? "Invalid request body."
+        : "Something went wrong on the server.",
+  });
+});
 
 const PORT = process.env.PORT || 5000;
 
-app.listen(PORT, () => {
-    console.log(`BriefReady server running on port ${PORT}`);
+const server = app.listen(PORT);
+
+server.on("listening", () => {
+  console.log(`BriefReady server running on port ${PORT}`);
+});
+
+server.on("error", (error) => {
+  console.error("Server failed to start:", error.message);
+  process.exit(1);
 });
